@@ -33,7 +33,7 @@ internal sealed unsafe class NullCodec : ICodec
             ctx.CurrentPos += size;
             _indexOutputBuffer += size;
         }
-        else
+        else if (_remainingVertexSize != 0)
         {
             uint size = Math.Min(_remainingVertexSize, 0x40000u);
             _remainingVertexSize -= size;
@@ -57,6 +57,9 @@ internal sealed unsafe class ZStdCodec : ICodec
 
     public void Initialize(in StreamContext indexStream, in StreamContext vertexStream, uint param, StackAllocator allocator)
     {
+        if (vertexStream.Size == 0)
+            return;
+
         nuint wkspSize = Zstd.DCtxWorkspaceSize;
         void* wksp = allocator.Alloc(wkspSize, 8);
         _dctx = Zstd.SetupDCtx(wksp, wkspSize);
@@ -77,68 +80,58 @@ internal sealed unsafe class ZStdCodec : ICodec
         _indexOutputBuffer = null;
     }
 
-    /// <summary>
-    /// One frame of zstd blocks, as nn::mc::CodecZstd::Decompress (TotK 1.2.1) reads them: the
-    /// index stream first and then the vertices, 128 KB of output a block, until the frame has
-    /// consumed 0x25800 bytes. Before each block a bit says whether it is stored raw; a
-    /// compressed one is preceded by its length as a big-endian VByte. The decoder's history
-    /// runs on across blocks and frames.
-    /// </summary>
     public void Decompress(DecompContext ctx)
     {
-        byte* start = ctx.CurrentPos;
-        long consumed = 0;
-        uint raw = (uint)ctx.BitStream0.Read(1);
-
-        do
+        nuint sizeRead = 0;
+        uint isNotCompressed = (uint)ctx.BitStream0.Read(1);
+        byte* basePos = ctx.CurrentPos;
+        while (sizeRead < 0x25800)
         {
-            byte* output;
-            uint outSize;
+            byte* currentPos = basePos + sizeRead;
+
+            nuint outSize;
+            void* outputBuffer;
             if (_remainingIndexSize != 0)
             {
-                outSize = Math.Min(_remainingIndexSize, 0x20000u);
-                _remainingIndexSize -= outSize;
-                output = _indexOutputBuffer;
-                _indexOutputBuffer += outSize;
+                uint size = Math.Min(_remainingIndexSize, 0x20000u);
+                _remainingIndexSize -= size;
+                outputBuffer = _indexOutputBuffer;
+                _indexOutputBuffer += size;
+                outSize = size;
             }
             else if (_remainingVertexSize != 0)
             {
-                outSize = Math.Min(_remainingVertexSize, 0x20000u);
-                _remainingVertexSize -= outSize;
-                output = _vertexOutputBuffer;
-                _vertexOutputBuffer += outSize;
+                uint size = Math.Min(_remainingVertexSize, 0x20000u);
+                _remainingVertexSize -= size;
+                outputBuffer = _vertexOutputBuffer;
+                _vertexOutputBuffer += size;
+                outSize = size;
             }
             else
             {
-                break;
+                ctx.CurrentPos = currentPos;
+                return;
             }
 
-            uint inSize = outSize;
-            if (raw == 0)
+            nuint inSize;
+            if (isNotCompressed == 0)
             {
-                byte* p = start + consumed;
-                uint length = 0;
-                byte b;
-                do
-                {
-                    b = *p++;
-                    length = (length << 7) | (uint)(b & 0x7f);
-                    consumed++;
-                } while ((b & 0x80) != 0);
-                inSize = length;
+                uint parsed = 0;
+                sizeRead += VByte.Decode(ref currentPos, ref parsed);
+                inSize = parsed;
+            }
+            else
+            {
+                inSize = outSize;
             }
 
-            byte* input = start + consumed;
-            uint thisRaw = raw;
-            raw = (uint)ctx.BitStream0.Read(1);
-            consumed += inSize;
+            sizeRead += inSize;
+            Zstd.DecompressBlock(_dctx, outputBuffer, outSize, currentPos, inSize, isNotCompressed);
+            isNotCompressed = (uint)ctx.BitStream0.Read(1);
+        }
 
-            Zstd.DecompressBlock(_dctx, output, outSize, input, inSize, thisRaw);
-        } while (consumed < 0x25800);
-
-        ctx.CurrentPos = start + consumed;
+        ctx.CurrentPos = basePos + sizeRead;
     }
-
 }
 
 internal sealed unsafe class MeshCodecCodec : ICodec, IDisposable
